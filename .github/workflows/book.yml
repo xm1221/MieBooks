@@ -11,40 +11,60 @@ concurrency:
   group: hexbook
   cancel-in-progress: false
 
+permissions:
+  contents: read
+
+env:
+  # 各书在 Pages 上的挂载点前缀（book 子目录 = slug）
+  PAGES_BASE_URL: https://hexbook.xm1221.cn
+
 jobs:
-  build-deploy:
+  # book 清单唯一事实来源：scripts/books.config.json。
+  # 加一本书只改这个 JSON + web/index.html 加卡片，下面的 job 全都不用动。
+  config:
+    name: Read book config
     runs-on: ubuntu-latest
+    outputs:
+      books: ${{ steps.gen.outputs.books }}
     steps:
       - uses: actions/checkout@v5
 
-      # 各 book 仓库（私有仓库需 MIEHEX_REPO_TOKEN secret）
-      - name: Checkout MieHexRevolution
+      - name: Generate matrix from scripts/books.config.json
+        id: gen
+        run: |
+          set -euo pipefail
+          matrix=$(jq --arg base "$PAGES_BASE_URL" -c \
+            '[.[] | {slug, repo, dir, pages_url: ($base + "/" + .slug)}]' \
+            scripts/books.config.json)
+          echo "books=$matrix" >> "$GITHUB_OUTPUT"
+          echo "matrix: $matrix"
+
+  # 每本书一个并行 job：一本书挂了不连坐其他书（fail-fast: false）。
+  # 注意 deploy 需要整批 build 成功才会跑——整站是全量覆盖，缺一本就会把书从站上删掉。
+  build:
+    name: Build ${{ matrix.book.slug }}
+    needs: config
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        book: ${{ fromJSON(needs.config.outputs.books) }}
+    steps:
+      # path 直接取 config 里的 dir：允许带空格（"Almightly Staff"）和带斜杠
+      # （"miehex1.20.1/miehex_for_bigpackage"）
+      - name: Checkout ${{ matrix.book.repo }}
         uses: actions/checkout@v5
         with:
-          repository: xm1221/MieHexRevolution1.20.1
-          path: books/miehex-revolution
+          repository: ${{ matrix.book.repo }}
+          path: ${{ matrix.book.dir }}
           token: ${{ secrets.MIEHEX_REPO_TOKEN || github.token }}
 
-      - name: Checkout AbadonedGreatwork
-        uses: actions/checkout@v5
-        with:
-          repository: xm1221/AbadonedGreatwork
-          path: books/abadoned-greatwork
-          token: ${{ secrets.MIEHEX_REPO_TOKEN || github.token }}
-
-      - name: Checkout Almightly-Staff
-        uses: actions/checkout@v5
-        with:
-          repository: xm1221/Almightly-Staff
-          path: books/almightly-staff
-          token: ${{ secrets.MIEHEX_REPO_TOKEN || github.token }}
-
-      - name: Checkout miehex_for_bigpackage
-        uses: actions/checkout@v5
-        with:
-          repository: xm1221/miehex_for_bigpackage
-          path: books/miehex-for-bigpackage
-          token: ${{ secrets.MIEHEX_REPO_TOKEN || github.token }}
+      # hexdoc 用 GITHUB_SHA 拼 raw.githubusercontent / github tree 链接，
+      # 必须是这本书本次 checkout 的真实 commit，不能写死分支名
+      - name: Read book commit
+        id: commit
+        working-directory: ${{ matrix.book.dir }}
+        run: echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
 
       - name: Set up Python
         uses: actions/setup-python@v6
@@ -55,64 +75,89 @@ jobs:
         uses: astral-sh/setup-uv@v7
 
       - name: Install xvfb (headless GL for hexdoc)
-        run: sudo apt-get update && sudo apt-get install -y xvfb
-
-      # ---- build each book ----
-      - name: Build miehex-revolution
-        working-directory: books/miehex-revolution
         run: |
+          sudo apt-get update
+          sudo apt-get install -y xvfb
+
+      # 环境变量走 step 级 env：hexdoc 的 pydantic-settings 优先级是真环境变量高于 .env，
+      # 所以不需要再 printf 生成 .env 文件。三个值全部从 matrix 项推导，不逐本手写。
+      - name: Build ${{ matrix.book.slug }}
+        working-directory: ${{ matrix.book.dir }}
+        env:
+          GITHUB_REPOSITORY: ${{ matrix.book.repo }}
+          GITHUB_SHA: ${{ steps.commit.outputs.sha }}
+          GITHUB_PAGES_URL: ${{ matrix.book.pages_url }}
+        run: |
+          set -euo pipefail
+          # merge 复用旧 sitemap 标记 → 必须先删 _site 再 build+merge
+          rm -rf _site
           uv sync
-          printf 'GITHUB_REPOSITORY=xm1221/MieHexRevolution1.20.1\nGITHUB_SHA=main\nGITHUB_PAGES_URL=https://hexbook.xm1221.cn/miehex-revolution\n' > .env
           xvfb-run -a uv run hexdoc build
           uv run hexdoc merge
 
-      - name: Build abadoned-greatwork
-        working-directory: books/abadoned-greatwork
-        run: |
-          uv sync
-          printf 'GITHUB_REPOSITORY=xm1221/AbadonedGreatwork\nGITHUB_SHA=main\nGITHUB_PAGES_URL=https://hexbook.xm1221.cn/abadoned-greatwork\n' > .env
-          xvfb-run -a uv run hexdoc build
-          uv run hexdoc merge
+      - name: Upload ${{ matrix.book.slug }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: book-${{ matrix.book.slug }}
+          path: ${{ matrix.book.dir }}/_site/dst/docs
+          if-no-files-found: error
+          # .nojekyll / .sitemap-marker.json 是隐藏文件，默认会被丢掉
+          include-hidden-files: true
 
-      - name: Build almightly-staff
-        working-directory: books/almightly-staff
-        run: |
-          uv sync
-          printf 'GITHUB_REPOSITORY=xm1221/Almightly-Staff\nGITHUB_SHA=main\nGITHUB_PAGES_URL=https://hexbook.xm1221.cn/almightly-staff\n' > .env
-          xvfb-run -a uv run hexdoc build
-          uv run hexdoc merge
+  deploy:
+    name: Assemble and deploy
+    needs:
+      - config
+      - build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
 
-      - name: Build miehex-for-bigpackage
-        working-directory: books/miehex-for-bigpackage
-        run: |
-          uv sync
-          printf 'GITHUB_REPOSITORY=xm1221/miehex_for_bigpackage\nGITHUB_SHA=main\nGITHUB_PAGES_URL=https://hexbook.xm1221.cn/miehex-for-bigpackage\n' > .env
-          xvfb-run -a uv run hexdoc build
-          uv run hexdoc merge
+      - name: Download book builds
+        uses: actions/download-artifact@v8
+        with:
+          pattern: book-*
+          path: artifacts
 
-      # ---- assemble full site (全量覆盖) ----
       - name: Assemble deploy directory
         run: |
+          set -euo pipefail
           rm -rf deploy
           mkdir -p deploy
-          for d in books/*/; do
-            slug=$(basename "$d")
+          for slug in $(jq -r '.[].slug' scripts/books.config.json); do
+            src="artifacts/book-$slug"
+            if [ ! -d "$src" ]; then
+              echo "missing build artifact for $slug"
+              exit 1
+            fi
+            if [ ! -f "$src/index.html" ]; then
+              echo "missing $src/index.html"
+              exit 1
+            fi
             mkdir -p "deploy/$slug"
-            cp -r "$d/_site/dst/docs/." "deploy/$slug/"
+            cp -r "$src/." "deploy/$slug/"
           done
           # 默认语言改为中文：hexdoc 根跳转 en_us -> zh_cn（书内仍可切换语言）
-          for d in deploy/*/; do
-            sed -i 's|/en_us"|/zh_cn"|' "$d/index.html"
+          for slug in $(jq -r '.[].slug' scripts/books.config.json); do
+            sed -i 's|/en_us"|/zh_cn"|' "deploy/$slug/index.html"
           done
+          # web/ 全量覆盖进 deploy/（导航首页 + icons + 背景图 + 问答页）
           cp -r web/. deploy/
 
+      # 校验目录列表从 config 生成，新加书自动纳入校验
       - name: Verify deploy directory
         run: |
+          set -euo pipefail
           test -f deploy/index.html || { echo "missing deploy/index.html"; exit 1; }
           test -d deploy/icons || { echo "missing deploy/icons"; exit 1; }
-          for d in miehex-revolution abadoned-greatwork almightly-staff miehex-for-bigpackage; do
-            test -f "deploy/$d/index.html" || { echo "missing deploy/$d/index.html"; exit 1; }
+          missing=0
+          for slug in $(jq -r '.[].slug' scripts/books.config.json); do
+            if [ ! -f "deploy/$slug/index.html" ]; then
+              echo "missing deploy/$slug/index.html"
+              missing=1
+            fi
           done
+          test "$missing" -eq 0 || exit 1
           echo "deploy verified: $(find deploy -type f | wc -l) files"
 
       - name: Deploy to Cloudflare Pages
