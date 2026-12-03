@@ -61,8 +61,12 @@ book 的**身份**（子目录 slug、GitHub 仓库、相对目录名）统一�
 ### CI 自动部署（.github/workflows/book.yml）
 
 - 触发：push main（本仓库）/ `workflow_dispatch` / `repository_dispatch`（各 book 仓库 push 后通知）
-- 流程：checkout 4 个 book 仓库 → 各自 `uv sync` + `hexdoc build/merge` → 组装 `deploy/`（全量）→ `wrangler-action` 部署到 Pages 项目 `hexbook`
-- 部署前有 `Verify deploy` 步骤：校验导航首页 + 4 个子目录 index.html 都存在，防止静默错误
+- book 清单只有一个来源：`scripts/books.config.json`。workflow 里不出现任何 book 名，`config` job 用 `jq` 把它展开成 matrix
+- 流程：`config`（生成 matrix）→ 每本书**一个并行 job**（`fail-fast: false`，一本挂了不连坐其他本）各自 `uv sync` + `hexdoc build/merge` → 产物 `upload-artifact` 传回 → `deploy` job 汇总组装 `deploy/`（全量）→ 校验 → `wrangler-action` 部署到 Pages 项目 `hexbook`
+- 构建期 `GITHUB_REPOSITORY` / `GITHUB_SHA` / `GITHUB_PAGES_URL` 走 step 级 `env:`（hexdoc 用 pydantic-settings，真环境变量优先于 `.env`），不再生成 `.env` 文件；`GITHUB_SHA` 取该书本次 checkout 的 `git rev-parse HEAD`
+- 部署前有 `Verify deploy` 步骤：校验导航首页 + config 里每本书的 `<slug>/index.html` 都存在，防止静默错误（目录列表同样由 config 生成）
+- 有书构建失败时 `deploy` 因 `needs` 不满足而跳过——整站是全量覆盖，宁可本次不发布也不发残缺站
+- 产物以 `tar.gz` 经 artifact 传递，**不是目录树**：`upload-artifact` 拒收含 `:` 的路径（同 NTFS 规则，禁 `" : < > | * ?` 与 CR/LF），而 hexdoc 用 pattern id 给页面目录命名，产物里必然出现 `patterns/mie_meta/miehex:brave_eval/` 这类路径。打包后冒号只是归档内的文件名数据，不参与 artifact 路径校验。隐藏文件（`.nojekyll`、`.sitemap-marker.json`）随归档一起走，无需 `include-hidden-files`
 
 各 book 仓库的 `.github/workflows/book-update.yml` 在 push main 时 POST repository_dispatch 到本仓库，实现「提交 book 自动更新整站」。
 
@@ -109,12 +113,12 @@ book 的**身份**（子目录 slug、GitHub 仓库、相对目录名）统一�
 
 ## 新增一本书的步骤
 
-1. `scripts/books.config.json` 加一条 `{ slug, repo, dir }`
-2. 本机把 book 仓库放到 `books.local.json` 的 root 下（或 `MieBooks/books/`）
+1. `scripts/books.config.json` 加一条 `{ slug, repo, dir }` —— CI 的 matrix、checkout 路径、构建目录、产物上传、组装、部署校验全部由这一条推导，**`.github/workflows/book.yml` 一个字都不用改**
+2. `web/index.html` 加一张卡片，`web/icons/` 放对应图标
 3. book 仓库侧完成 hexdoc 适配（关键点见下）
-4. `.github/workflows/book.yml`：加 checkout 步骤 + build 步骤 + `Verify deploy` 里的目录校验
-5. `web/index.html` 加一张卡片，`web/icons/` 放对应图标
-6. 本机 `.\scripts\deploy-book.ps1` 全量部署验证
+4. 本机把 book 仓库放到 `books.local.json` 的 root 下（或 `MieBooks/books/`），`.\scripts\deploy-book.ps1` 全量部署验证
+
+`dir` 是 book 仓库在 workspace 里的落点目录名，可以带空格（如 `Almightly Staff`）或带斜杠（如 `miehex1.20.1/miehex_for_bigpackage`）——checkout 的 `path:` 和构建的 `working-directory:` 都直接用这个值。
 
 ### hexdoc 适配要点（新书常见坑）
 
