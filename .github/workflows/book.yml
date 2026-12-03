@@ -95,14 +95,24 @@ jobs:
           xvfb-run -a uv run hexdoc build
           uv run hexdoc merge
 
+      # hexdoc 会把 pattern 页输出成「命名空间:pattern」目录，而 artifact 服务为了兼容
+      # NTFS 直接拒收含 ':' 的路径（Double quote / Colon / < > | * ? / CR / LF）。
+      # 所以打成 tar.gz 再传：包里的 ':' 只是文件名数据，不参与 artifact 路径校验，
+      # 隐藏文件（.nojekyll / .sitemap-marker.json）也一并入包，不需要 include-hidden-files。
+      - name: Package ${{ matrix.book.slug }}
+        working-directory: ${{ matrix.book.dir }}
+        run: |
+          set -euo pipefail
+          test -f _site/dst/docs/index.html || { echo "no _site/dst/docs/index.html after merge"; exit 1; }
+          tar -czf "$RUNNER_TEMP/book-${{ matrix.book.slug }}.tar.gz" -C _site/dst/docs .
+          echo "packed $(find _site/dst/docs -type f | wc -l) files ($(du -h "$RUNNER_TEMP/book-${{ matrix.book.slug }}.tar.gz" | cut -f1))"
+
       - name: Upload ${{ matrix.book.slug }}
         uses: actions/upload-artifact@v7
         with:
           name: book-${{ matrix.book.slug }}
-          path: ${{ matrix.book.dir }}/_site/dst/docs
+          path: ${{ runner.temp }}/book-${{ matrix.book.slug }}.tar.gz
           if-no-files-found: error
-          # .nojekyll / .sitemap-marker.json 是隐藏文件，默认会被丢掉
-          include-hidden-files: true
 
   deploy:
     name: Assemble and deploy
@@ -118,6 +128,8 @@ jobs:
         with:
           pattern: book-*
           path: artifacts
+          # merge-multiple 为 false → 每个 artifact 落在 artifacts/<artifact 名>/ 下
+          merge-multiple: false
 
       - name: Assemble deploy directory
         run: |
@@ -125,17 +137,20 @@ jobs:
           rm -rf deploy
           mkdir -p deploy
           for slug in $(jq -r '.[].slug' scripts/books.config.json); do
-            src="artifacts/book-$slug"
-            if [ ! -d "$src" ]; then
-              echo "missing build artifact for $slug"
-              exit 1
+            tgz="artifacts/book-$slug/book-$slug.tar.gz"
+            if [ ! -f "$tgz" ]; then
+              # download-artifact 只匹配到单个 artifact 时会直接解到 path 根、不建子目录，
+              # 配置砍到只剩一本书时走这条分支
+              alt="artifacts/book-$slug.tar.gz"
+              [ -f "$alt" ] && tgz="$alt"
             fi
-            if [ ! -f "$src/index.html" ]; then
-              echo "missing $src/index.html"
+            if [ ! -f "$tgz" ]; then
+              echo "missing build artifact for $slug ($tgz)"
               exit 1
             fi
             mkdir -p "deploy/$slug"
-            cp -r "$src/." "deploy/$slug/"
+            tar -xzf "$tgz" -C "deploy/$slug"
+            echo "$slug: $(find "deploy/$slug" -type f | wc -l) files"
           done
           # 默认语言改为中文：hexdoc 根跳转 en_us -> zh_cn（书内仍可切换语言）
           for slug in $(jq -r '.[].slug' scripts/books.config.json); do
